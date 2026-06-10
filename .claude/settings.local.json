@@ -1,0 +1,27 @@
+{
+  "apiKeyHelper": "echo fe_oa_1f0088f09b5f2b717edcb078a0682efc37389772b6b8ad1e",
+  "env": {
+    "ANTHROPIC_API_KEY": "fe_oa_1f0088f09b5f2b717edcb078a0682efc37389772b6b8ad1e",
+    "ANTHROPIC_BASE_URL": "https://cc.freemodel.dev",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"
+  },
+  "permissions": {
+    "allow": [
+      "Bash(go version *)",
+      "Bash(git -C /root/workspace/blockaid status)",
+      "Bash(pkill -9 -f blockstack)",
+      "Bash(chmod +x test_chunking.sh)",
+      "Bash(./test_chunking.sh)",
+      "Read(//tmp/**)",
+      "Bash(mount)",
+      "Bash(pkill -x blockstack)",
+      "Bash(fusermount3 -u /tmp/poolmnt)",
+      "Bash(git --version)",
+      "Read(//root/go/pkg/mod/github.com/libp2p/**)",
+      "Bash(git add *)",
+      "Bash(git rm *)",
+      "Bash(git commit -q -m ' *)"
+    ],
+    "deny": []
+  }
+}

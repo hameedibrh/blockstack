@@ -1,0 +1,5 @@
+/blockstack
+*.tmp
+*.test
+out.txt
+.claude/

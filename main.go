@@ -1,0 +1,386 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+
+	"github.com/libp2p/go-libp2p/core/peer"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+		os.Exit(1)
+	}
+	var err error
+	switch os.Args[1] {
+	case "init":
+		err = cmdInit(os.Args[2:])
+	case "join":
+		err = cmdJoin(os.Args[2:])
+	case "start":
+		err = cmdStart(os.Args[2:])
+	case "approve":
+		err = cmdApprove(os.Args[2:])
+	case "requests":
+		err = cmdRequests(os.Args[2:])
+	case "put":
+		err = cmdPut(os.Args[2:])
+	case "get":
+		err = cmdGet(os.Args[2:])
+	case "ls":
+		err = cmdLs(os.Args[2:])
+	case "status":
+		err = cmdStatus(os.Args[2:])
+	default:
+		usage()
+		os.Exit(1)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+}
+
+func usage() {
+	fmt.Fprint(os.Stderr, `BlockStack — decentralized encrypted storage pool
+
+Usage:
+  blockstack init     [--name NAME] [--port N] [--ctrl N] [--share 20]   create a cluster (you are admin)
+  blockstack join     [--cluster ID] [--role contributor] [--port N] [--ctrl N] [--share 20]
+  blockstack start    [--mount DIR]                                      run the node daemon
+  blockstack requests                                                    (admin) list pending join requests
+  blockstack approve  <node-name|peer-id> [--role R]                     (admin) admit a member, grant the pool key
+  blockstack put      <file> [--name NAME]
+  blockstack get      <name> [--out FILE]
+  blockstack ls
+  blockstack status
+
+Members never receive the pool key until an admin approves them. Set
+BLOCKSTACK_HOME to run multiple nodes on one machine.
+`)
+}
+
+func cmdInit(args []string) error {
+	fs := flag.NewFlagSet("init", flag.ExitOnError)
+	port := fs.Int("port", 0, "libp2p listen port")
+	ctrl := fs.Int("ctrl", 7654, "local control API port")
+	name := fs.String("name", "pool", "cluster name")
+	share := fs.Int("share", 20, "GB pledged to pool")
+	_ = fs.Parse(args)
+
+	cfg, err := ensureConfig()
+	if err != nil {
+		return err
+	}
+	if cfg.Cluster != nil {
+		return fmt.Errorf("node already in cluster %q (role %s)", cfg.Cluster.ClusterName, cfg.Cluster.Role)
+	}
+	priv, err := loadOrCreateIdentity()
+	if err != nil {
+		return err
+	}
+	pid, err := peer.IDFromPrivateKey(priv)
+	if err != nil {
+		return err
+	}
+	cfg.ListenPort = *port
+	cfg.CtrlPort = *ctrl
+	cfg.ShareGB = *share
+	cfg.Cluster = &Membership{
+		ClusterID:   newClusterID(),
+		ClusterName: *name,
+		AdminPeerID: pid.String(),
+		Role:        roleAdmin,
+		Status:      statusApproved,
+		PoolKeyB64:  newPoolKeyB64(),
+	}
+	if err := cfg.save(); err != nil {
+		return err
+	}
+	if err := (&AdminState{ClusterID: cfg.Cluster.ClusterID, Requests: map[string]JoinReq{}}).save(); err != nil {
+		return err
+	}
+	fmt.Printf("Cluster %q created (id %s).\n", cfg.Cluster.ClusterName, cfg.Cluster.ClusterID)
+	fmt.Printf("You are admin: %s\n\n", pid)
+	fmt.Println("Members join with:  blockstack join --cluster", cfg.Cluster.ClusterID)
+	fmt.Println("List requests:      blockstack requests")
+	fmt.Println("Approve a member:   blockstack approve <node-name|peer-id>")
+	fmt.Println("Start the node:     blockstack start")
+	return nil
+}
+
+func cmdJoin(args []string) error {
+	fs := flag.NewFlagSet("join", flag.ExitOnError)
+	cluster := fs.String("cluster", "", "cluster id to join (optional on a single-cluster LAN)")
+	port := fs.Int("port", 0, "libp2p listen port")
+	ctrl := fs.Int("ctrl", 7654, "local control API port")
+	role := fs.String("role", "contributor", "requested role: maintainer|contributor")
+	share := fs.Int("share", 20, "GB pledged to pool")
+	_ = fs.Parse(args)
+
+	cfg, err := ensureConfig()
+	if err != nil {
+		return err
+	}
+	if cfg.activated() {
+		return fmt.Errorf("node already activated in cluster %q", cfg.Cluster.ClusterName)
+	}
+	cfg.ListenPort = *port
+	cfg.CtrlPort = *ctrl
+	cfg.ShareGB = *share
+	cfg.Cluster = &Membership{
+		ClusterID: *cluster,
+		Role:      *role,
+		Status:    statusPending,
+	}
+	if err := cfg.save(); err != nil {
+		return err
+	}
+	if _, err := loadOrCreateBoxKey(); err != nil {
+		return err
+	}
+	fmt.Printf("Join request prepared (requested role: %s).\n", *role)
+	fmt.Println("Start the node to send it:  blockstack start")
+	fmt.Println("You receive the pool key only after an admin approves you.")
+	return nil
+}
+
+func cmdStart(args []string) error {
+	fs := flag.NewFlagSet("start", flag.ExitOnError)
+	mountDir := fs.String("mount", "", "mount the pool as a read-write filesystem at this dir")
+	_ = fs.Parse(args)
+	cfg, err := loadConfig()
+	if err != nil {
+		return err
+	}
+	if cfg.Cluster == nil {
+		return fmt.Errorf("node is not in a cluster — run `blockstack init` or `blockstack join` first")
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	n, err := newNode(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("BlockStack node up. peer=%s role=%s membership=%s share=%dGB\n",
+		n.selfID(), cfg.role(), cfg.Cluster.Status, cfg.ShareGB)
+	if cfg.Cluster.Role == roleAdmin {
+		fmt.Printf("cluster %q (id %s) — you are admin; `blockstack requests` to review joins\n",
+			cfg.Cluster.ClusterName, cfg.Cluster.ClusterID)
+	} else if !cfg.activated() {
+		fmt.Println("awaiting admin approval; polling discovered peers for the pool key…")
+	}
+	for _, a := range n.host.Addrs() {
+		fmt.Printf("  listen %s/p2p/%s\n", a, n.selfID())
+	}
+	fmt.Printf("control API on 127.0.0.1:%d\n", cfg.CtrlPort)
+
+	if *mountDir != "" {
+		if _, err := mountPool(ctx, n, *mountDir); err != nil {
+			return fmt.Errorf("mount: %w", err)
+		}
+		fmt.Printf("pool mounted (read-write) at %s\n", *mountDir)
+	}
+
+	errc := make(chan error, 1)
+	go func() { errc <- n.serveControl(fmt.Sprintf("127.0.0.1:%d", cfg.CtrlPort)) }()
+	select {
+	case <-ctx.Done():
+		fmt.Println("\nshutting down")
+		return n.host.Close()
+	case err := <-errc:
+		return err
+	}
+}
+
+func cmdApprove(args []string) error {
+	fs := flag.NewFlagSet("approve", flag.ExitOnError)
+	if len(args) < 1 {
+		return fmt.Errorf("usage: blockstack approve <node-name|peer-id> [--role R]")
+	}
+	who := args[0]
+	role := fs.String("role", "", "role to grant (default: the requested role)")
+	_ = fs.Parse(args[1:])
+	base, err := ctrlBase()
+	if err != nil {
+		return err
+	}
+	u := base + "/approve?peer=" + url.QueryEscape(who)
+	if *role != "" {
+		u += "&role=" + url.QueryEscape(*role)
+	}
+	resp, err := http.Post(u, "application/json", nil)
+	if err != nil {
+		return fmt.Errorf("daemon unreachable (is `blockstack start` running?): %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 {
+		return fmt.Errorf("%s", body)
+	}
+	fmt.Printf("approved:\n%s", body)
+	return nil
+}
+
+func cmdRequests(args []string) error {
+	base, err := ctrlBase()
+	if err != nil {
+		return err
+	}
+	resp, err := http.Get(base + "/requests")
+	if err != nil {
+		return fmt.Errorf("daemon unreachable: %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 {
+		return fmt.Errorf("%s", body)
+	}
+	var reqs []JoinReq
+	if json.Unmarshal(body, &reqs) != nil {
+		fmt.Print(string(body))
+		return nil
+	}
+	if len(reqs) == 0 {
+		fmt.Println("(no join requests)")
+		return nil
+	}
+	fmt.Printf("%-28s %-12s %-10s %s\n", "NODE", "REQUESTED", "GRANTED", "STATE")
+	for _, r := range reqs {
+		state := "pending"
+		if r.Approved {
+			state = "approved"
+		}
+		fmt.Printf("%-28s %-12s %-10s %s\n", r.NodeName, r.RequestedRole, r.GrantedRole, state)
+	}
+	return nil
+}
+
+// ---- CLI client (talks to local daemon) ----
+
+func ctrlBase() (string, error) {
+	cfg, err := loadConfig()
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("http://127.0.0.1:%d", cfg.CtrlPort), nil
+}
+
+func cmdPut(args []string) error {
+	fs := flag.NewFlagSet("put", flag.ExitOnError)
+	name := fs.String("name", "", "pool name (default: file base name)")
+	if len(args) < 1 {
+		return fmt.Errorf("usage: blockstack put <file> [--name NAME]")
+	}
+	path := args[0]
+	_ = fs.Parse(args[1:]) // flags may follow the positional
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	nm := *name
+	if nm == "" {
+		nm = filepath.Base(path)
+	}
+	base, err := ctrlBase()
+	if err != nil {
+		return err
+	}
+	resp, err := http.Post(base+"/put?name="+url.QueryEscape(nm), "application/octet-stream", bytes.NewReader(data))
+	if err != nil {
+		return fmt.Errorf("daemon unreachable (is `blockstack start` running?): %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 {
+		return fmt.Errorf("%s", body)
+	}
+	fmt.Printf("uploaded %q\n%s", nm, body)
+	return nil
+}
+
+func cmdGet(args []string) error {
+	fs := flag.NewFlagSet("get", flag.ExitOnError)
+	out := fs.String("out", "", "output file (default: stdout)")
+	if len(args) < 1 {
+		return fmt.Errorf("usage: blockstack get <name> [--out FILE]")
+	}
+	name := args[0]
+	_ = fs.Parse(args[1:]) // flags may follow the positional
+	base, err := ctrlBase()
+	if err != nil {
+		return err
+	}
+	resp, err := http.Get(base + "/get?name=" + url.QueryEscape(name))
+	if err != nil {
+		return fmt.Errorf("daemon unreachable: %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 {
+		return fmt.Errorf("%s", body)
+	}
+	if *out == "" {
+		_, _ = os.Stdout.Write(body)
+		return nil
+	}
+	return os.WriteFile(*out, body, 0o644)
+}
+
+func cmdLs(args []string) error {
+	base, err := ctrlBase()
+	if err != nil {
+		return err
+	}
+	resp, err := http.Get(base + "/ls")
+	if err != nil {
+		return fmt.Errorf("daemon unreachable: %w", err)
+	}
+	defer resp.Body.Close()
+	var rows []lsRow
+	if err := json.NewDecoder(resp.Body).Decode(&rows); err != nil {
+		return err
+	}
+	if len(rows) == 0 {
+		fmt.Println("(pool empty)")
+		return nil
+	}
+	fmt.Printf("%-24s %10s %8s %s\n", "NAME", "SIZE", "COPIES", "STATUS")
+	for _, r := range rows {
+		status := "ONLINE"
+		if r.Deleted {
+			status = "DELETED"
+		} else if !r.Online {
+			status = "OFFLINE"
+		}
+		fmt.Printf("%-24s %10d %8d %s\n", r.Name, r.Size, r.Holders, status)
+	}
+	return nil
+}
+
+func cmdStatus(args []string) error {
+	base, err := ctrlBase()
+	if err != nil {
+		return err
+	}
+	resp, err := http.Get(base + "/status")
+	if err != nil {
+		return fmt.Errorf("daemon unreachable: %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	fmt.Print(string(body))
+	return nil
+}
