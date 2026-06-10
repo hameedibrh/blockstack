@@ -37,6 +37,10 @@ func main() {
 		err = cmdPut(os.Args[2:])
 	case "get":
 		err = cmdGet(os.Args[2:])
+	case "rm":
+		err = cmdRm(os.Args[2:])
+	case "mv":
+		err = cmdMv(os.Args[2:])
 	case "ls":
 		err = cmdLs(os.Args[2:])
 	case "status":
@@ -62,6 +66,8 @@ Usage:
   blockstack approve  <node-name|peer-id> [--role R]                     (admin) admit a member, grant the pool key
   blockstack put      <file> [--name NAME]
   blockstack get      <name> [--out FILE]
+  blockstack rm       <name>                                             tombstone a file pool-wide
+  blockstack mv       <old> <new>                                        rename a file (data stays put)
   blockstack ls
   blockstack status
 
@@ -354,6 +360,48 @@ func cmdGet(args []string) error {
 	defer f.Close()
 	_, err = io.Copy(f, resp.Body)
 	return err
+}
+
+func cmdRm(args []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("usage: blockstack rm <name>")
+	}
+	base, err := ctrlBase()
+	if err != nil {
+		return err
+	}
+	resp, err := http.Post(base+"/rm?name="+url.QueryEscape(args[0]), "", nil)
+	if err != nil {
+		return fmt.Errorf("daemon unreachable: %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 {
+		return fmt.Errorf("%s", body)
+	}
+	fmt.Printf("removed %s\n", args[0])
+	return nil
+}
+
+func cmdMv(args []string) error {
+	if len(args) < 2 {
+		return fmt.Errorf("usage: blockstack mv <old> <new>")
+	}
+	base, err := ctrlBase()
+	if err != nil {
+		return err
+	}
+	resp, err := http.Post(base+"/mv?from="+url.QueryEscape(args[0])+"&to="+url.QueryEscape(args[1]), "", nil)
+	if err != nil {
+		return fmt.Errorf("daemon unreachable: %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 {
+		return fmt.Errorf("%s", body)
+	}
+	fmt.Printf("renamed %s -> %s\n", args[0], args[1])
+	return nil
 }
 
 func cmdLs(args []string) error {

@@ -47,6 +47,8 @@ var (
 	_ fs.NodeReaddirer = (*poolRoot)(nil)
 	_ fs.NodeLookuper  = (*poolRoot)(nil)
 	_ fs.NodeCreater   = (*poolRoot)(nil)
+	_ fs.NodeUnlinker  = (*poolRoot)(nil)
+	_ fs.NodeRenamer   = (*poolRoot)(nil)
 )
 
 func (r *poolRoot) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
@@ -87,6 +89,42 @@ func (r *poolRoot) Create(ctx context.Context, name string, flags, mode uint32, 
 	// dirty=true so an empty create (touch) still materialises a pool object.
 	h := &poolWriteHandle{node: r.node, name: name, dirty: true}
 	return inode, h, fuse.FOPEN_DIRECT_IO, 0
+}
+
+// Unlink tombstones a pool file (`rm mnt/f`). Role-gated like Create: a
+// contributor gets EACCES, mirroring the HTTP 403. The tombstone gossips, so the
+// file vanishes from every node's listing. Data blocks are reclaimed later.
+func (r *poolRoot) Unlink(ctx context.Context, name string) syscall.Errno {
+	if !r.node.canWrite() {
+		return syscall.EACCES
+	}
+	e, ok := r.node.index.get(name)
+	if !ok || e.Deleted {
+		return syscall.ENOENT
+	}
+	cctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := r.node.deleteEntry(cctx, name); err != nil {
+		return syscall.EIO
+	}
+	return 0
+}
+
+// Rename moves a pool file to a new name (`mv mnt/a mnt/b`). Flat namespace only:
+// the pool has no directories, so newParent must be this same root. Role-gated.
+func (r *poolRoot) Rename(ctx context.Context, name string, newParent fs.InodeEmbedder, newName string, flags uint32) syscall.Errno {
+	if !r.node.canWrite() {
+		return syscall.EACCES
+	}
+	if _, ok := newParent.(*poolRoot); !ok {
+		return syscall.EXDEV // can't move outside the flat pool namespace
+	}
+	cctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := r.node.renameEntry(cctx, name, newName); err != nil {
+		return syscall.EIO
+	}
+	return 0
 }
 
 // poolFile is one file in the pool.

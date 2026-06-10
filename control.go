@@ -29,6 +29,8 @@ func (n *Node) serveControl(addr string) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/put", n.httpPut)
 	mux.HandleFunc("/get", n.httpGet)
+	mux.HandleFunc("/rm", n.httpRm)
+	mux.HandleFunc("/mv", n.httpMv)
 	mux.HandleFunc("/ls", n.httpLs)
 	mux.HandleFunc("/status", n.httpStatus)
 	mux.HandleFunc("/requests", n.httpRequests)
@@ -156,6 +158,73 @@ func (n *Node) putStream(ctx context.Context, name string, src io.Reader) (strin
 	return manifest, total, holders, nil
 }
 
+// deleteEntry writes a signed tombstone for name: a new revision with Deleted=true
+// that keeps the original CID/Chunks (so acceptEntry's CID==manifestCID(Chunks)
+// check still holds and the signed root authenticates the chunk list). The newer
+// ModTime makes it win the LWW merge pool-wide; gossip propagates it. The chunk
+// blocks are left on disk to be reclaimed later — only the manifest is tombstoned.
+// Caller is responsible for the role gate (canWrite) before invoking.
+func (n *Node) deleteEntry(ctx context.Context, name string) error {
+	e, ok := n.index.get(name)
+	if !ok {
+		return fmt.Errorf("no such file: %s", name)
+	}
+	if e.Deleted {
+		return nil // already tombstoned; idempotent
+	}
+	e.Deleted = true
+	e.ModTime = time.Now().UnixNano()
+	e.Uploader = n.selfID()
+	e.UploaderRole = n.cfg.role()
+	sig, err := signEntry(n.priv, e)
+	if err != nil {
+		return err
+	}
+	e.Sig = sig
+	n.index.put(e)
+	_ = n.publishEntry(ctx, e)
+	return nil
+}
+
+// renameEntry moves a pool file from old to new without touching any chunk block:
+// it signs a fresh entry under the new name carrying the same CID/Chunks/Holders/
+// Size (the data already lives on those holders), then tombstones the old name.
+// Both revisions are signed by this node and gossiped. Caller is responsible for
+// the role gate (canWrite) before invoking.
+func (n *Node) renameEntry(ctx context.Context, oldName, newName string) error {
+	if oldName == newName {
+		return nil
+	}
+	src, ok := n.index.get(oldName)
+	if !ok || src.Deleted {
+		return fmt.Errorf("no such file: %s", oldName)
+	}
+	if dst, ok := n.index.get(newName); ok && !dst.Deleted {
+		return fmt.Errorf("destination exists: %s", newName)
+	}
+	now := time.Now().UnixNano()
+	moved := Entry{
+		Name:         newName,
+		Size:         src.Size,
+		CID:          src.CID,
+		Chunks:       src.Chunks,
+		Holders:      src.Holders,
+		ModTime:      now,
+		Uploader:     n.selfID(),
+		UploaderRole: n.cfg.role(),
+	}
+	sig, err := signEntry(n.priv, moved)
+	if err != nil {
+		return err
+	}
+	moved.Sig = sig
+	n.index.put(moved)
+	if err := n.publishEntry(ctx, moved); err != nil {
+		return err
+	}
+	return n.deleteEntry(ctx, oldName)
+}
+
 // readFile is the buffered convenience wrapper around readStream, used by the FUSE
 // mount which serves reads from an in-memory copy.
 func (n *Node) readFile(ctx context.Context, e Entry) ([]byte, error) {
@@ -213,6 +282,58 @@ func (n *Node) httpGet(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "offline: "+err.Error(), 503)
 		return
 	}
+}
+
+// httpRm tombstones a pool file. Same write gate as put: an approved member whose
+// role may upload. The file disappears from every node's listing as the tombstone
+// gossips.
+func (n *Node) httpRm(w http.ResponseWriter, r *http.Request) {
+	if !n.cfg.activated() {
+		http.Error(w, "forbidden: node not yet approved into a cluster (await admin approval)", 403)
+		return
+	}
+	if !canUpload(n.cfg.role()) {
+		http.Error(w, "forbidden: role "+n.cfg.role()+" may not modify the pool (storage-only)", 403)
+		return
+	}
+	name := r.URL.Query().Get("name")
+	if name == "" {
+		http.Error(w, "missing name", 400)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	if err := n.deleteEntry(ctx, name); err != nil {
+		http.Error(w, err.Error(), 404)
+		return
+	}
+	writeJSON(w, map[string]any{"deleted": name})
+}
+
+// httpMv renames a pool file (data stays put; only the manifest's name changes).
+// Same write gate as put.
+func (n *Node) httpMv(w http.ResponseWriter, r *http.Request) {
+	if !n.cfg.activated() {
+		http.Error(w, "forbidden: node not yet approved into a cluster (await admin approval)", 403)
+		return
+	}
+	if !canUpload(n.cfg.role()) {
+		http.Error(w, "forbidden: role "+n.cfg.role()+" may not modify the pool (storage-only)", 403)
+		return
+	}
+	from := r.URL.Query().Get("from")
+	to := r.URL.Query().Get("to")
+	if from == "" || to == "" {
+		http.Error(w, "missing from/to", 400)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	if err := n.renameEntry(ctx, from, to); err != nil {
+		http.Error(w, err.Error(), 409)
+		return
+	}
+	writeJSON(w, map[string]any{"from": from, "to": to})
 }
 
 func (n *Node) httpLs(w http.ResponseWriter, r *http.Request) {

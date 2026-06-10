@@ -75,11 +75,17 @@ BLOCKSTACK_HOME=/tmp/a ./blockstack start &
 BLOCKSTACK_HOME=/tmp/b ./blockstack start &
 BLOCKSTACK_HOME=/tmp/c ./blockstack start &
 
-# upload, list, download
+# upload, list, download, rename, delete
 BLOCKSTACK_HOME=/tmp/a ./blockstack put ./photo.jpg --name photo.jpg
 BLOCKSTACK_HOME=/tmp/b ./blockstack ls
 BLOCKSTACK_HOME=/tmp/c ./blockstack get photo.jpg --out ./out.jpg
+BLOCKSTACK_HOME=/tmp/a ./blockstack mv photo.jpg album/photo.jpg   # rename (data stays put)
+BLOCKSTACK_HOME=/tmp/a ./blockstack rm album/photo.jpg            # tombstone pool-wide
 ```
+
+`rm`/`mv` are role-gated like `put` (admin/maintainer only) and propagate as
+signed tombstones; a deleted file shows as `DELETED` in `ls` and `get` returns
+410. Through a `--mount`, `rm file` and `mv a b` work as normal filesystem ops.
 
 On separate machines, drop `BLOCKSTACK_HOME` (uses `~/.blockstack`) and they
 discover each other automatically on the same LAN.
