@@ -26,7 +26,7 @@ on its own disk. Redundancy + failover; files marked OFFLINE when all holders do
 | `store.go` | content-addressed block store (opaque ciphertext on disk, CID-keyed) |
 | `index.go` | pool manifest `Entry` (`cid`=manifest root, `chunks`=ordered chunk CIDs, +`uploader`/`uploader_role`/`sig`/`Deleted`/`Size`), LWW merge, holder-set union, `addHolder` |
 | `node.go` | libp2p host, mDNS, protocols `/blockstack/{get,put,index,join}/1.0.0`, replication, gossip, re-replication loop, `acceptEntry` (sig verify), join/approval + sealed-key poll loop |
-| `control.go` | local HTTP control API (`/put`+activation+role gate+sign, `/get /ls /status /requests /approve`), shared `putFile`, `canWrite` |
+| `control.go` | local HTTP control API (`/put`+activation+role gate+sign, `/get /ls /status /requests /approve`), streaming `putStream`/`readStream` (+buffered `putFile`/`readFile` wrappers for the mount), `canWrite` |
 | `mount.go` | FUSE read-only filesystem (build tag `linux`) |
 | `mount_other.go` | non-linux stub |
 | `README.md` | user-facing docs |
@@ -49,14 +49,18 @@ re-replication heartbeat + control HTTP server.
 - [x] Slice 4: **FUSE mount (Linux)** — `start --mount <dir>` (`mount.go`, build-tagged `linux`; `mount_other.go` stub for other OS). Read fetches+decrypts whole file to memory. Offline file → listed but `cat` = EIO. Uses `github.com/hanwen/go-fuse/v2`.
 - [x] Slice 5: **cluster join-approval + sealed pool-key distribution** — replaces paste-the-key. `init` makes you admin (cluster id, auto pool key); members `join --cluster <id>` then `start` → pending. Admin `requests` lists the ledger, `approve <name|peer-id>` admits them. Member's `joinPollLoop` polls discovered peers over `/blockstack/join/1.0.0`; admin returns the pool key **sealed to the member's NaCl box pubkey** (`sealToBox`/`openBox`), member opens it and activates. Pre-activation `put` → 403 ("not yet approved"). Verified live: 2 members went pending → approved → activated and read/wrote pool files.
 - [x] Slice 6: **writable FUSE mount (write-through)** — `Create`/`Open(O_WRONLY|O_RDWR)` buffer plaintext in memory, commit on Flush/Release via shared `node.putFile` (encrypt+store+replicate+gossip). Role-gated: contributor mount is 0444, new-file write → EACCES (mirrors HTTP 403). Verified live: file dropped into A's mount became a 2-copy ONLINE pool object, gossiped to B, fetched+decrypted; B-uploaded file `cat`s through A's mount; contributor write denied.
-- [x] Slice 7: **content chunking + manifest CID** — files split into 1 MiB plaintext chunks (`chunkSize`, `splitChunks` in crypto.go); each chunk encrypted/stored/replicated as its own CID block. `Entry.CID` is now a **manifest root** = `manifestCID` (sha256 over the ordered chunk CIDs); `Entry.Chunks` holds the list. Signature still covers CID, and `acceptEntry` checks `CID == manifestCID(Chunks)`, so the signed root transitively authenticates the chunk list (no swapping chunks under a valid sig). All chunks of a file co-locate on one holder set (`replicateChunks`), keeping failover/offline/re-replication file-grained (`holdsFile` replaces `store.has(CID)`). Shared `node.readFile` reassembles+verifies+decrypts (used by `httpGet` and the mount). Verified live: 3 MiB file → 3 distinct blocks; reassembly byte-identical; per-chunk failover (uploader offline, served by another holder); 2.5 MiB written through the mount → 3 chunks, reassembled identical on another node.
+- [x] Slice 7: **content chunking + manifest CID** — files split into 1 MiB plaintext chunks (`chunkSize` in crypto.go); each chunk encrypted/stored/replicated as its own CID block. `Entry.CID` is now a **manifest root** = `manifestCID` (sha256 over the ordered chunk CIDs); `Entry.Chunks` holds the list. Signature still covers CID, and `acceptEntry` checks `CID == manifestCID(Chunks)`, so the signed root transitively authenticates the chunk list (no swapping chunks under a valid sig). All chunks of a file co-locate on one holder set, keeping failover/offline/re-replication file-grained (`holdsFile` replaces `store.has(CID)`). Verified live: 3 MiB file → 3 distinct blocks; reassembly byte-identical; per-chunk failover (uploader offline, served by another holder); 2.5 MiB written through the mount → 3 chunks, reassembled identical on another node.
+- [x] Slice 8: **streaming chunk I/O** — put/get no longer buffer the whole file in RAM. CLI `put` streams the file as the request body (`http.NewRequest` with `ContentLength`); `get` `io.Copy`s the response straight to disk/stdout. Daemon side: `putStream(name, io.Reader)` picks the replica holder set once, then loops `io.ReadFull(chunkSize)` → encrypt → store → push-to-replicas, one chunk in memory at a time; `readStream(entry, io.Writer)` verifies the manifest then fetches+decrypts+writes each chunk in order. Replaced `splitChunks` (whole-slice) and `replicateChunks` (whole-file blob set). Buffered `putFile`/`readFile` kept as thin wrappers so the in-memory FUSE mount is unchanged. Control-API put/get timeout raised 15s→10min for large files. Verified live: 3 MiB chunking test still green; 12 MiB exact-multiple → 12 chunks, byte-identical round-trip (no spurious trailing chunk); empty file → 0 chunks/size 0 round-trips clean; per-chunk failover + multi-chunk write-through mount unchanged.
 
 ## IN PROGRESS / NEXT (roadmap order)
 1. **macFUSE / WinFSP** backends (mount currently Linux-only; can't verify in this Linux sandbox).
-2. **Streaming chunk I/O** — put/readFile still buffer the whole file in RAM; stream chunks to/from disk so files larger than memory work. (Chunking is in place; only the in-memory buffering remains.)
-3. DHT + relay for WAN (currently mDNS LAN-only).
-4. Holder-set pruning + configurable replication factor.
-5. Deletes/renames through the mount (Unlink/Rename → tombstone gossip; `Entry.Deleted` already exists, no FUSE wiring yet).
+2. DHT + relay for WAN (currently mDNS LAN-only).
+3. Holder-set pruning + configurable replication factor.
+4. Deletes/renames through the mount (Unlink/Rename → tombstone gossip; `Entry.Deleted` already exists, no FUSE wiring yet).
+
+> NOTE: streaming chunk I/O on the HTTP path is done (slice 8). The FUSE **mount** still
+> buffers whole files via the `putFile`/`readFile` wrappers — fine for small files,
+> but a true streaming mount (chunk-backed page cache) is a later refinement.
 
 ## How to run (3 nodes on one host)
 ```bash

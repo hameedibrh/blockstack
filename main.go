@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"flag"
@@ -286,10 +285,11 @@ func cmdPut(args []string) error {
 	}
 	path := args[0]
 	_ = fs.Parse(args[1:]) // flags may follow the positional
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return err
 	}
+	defer f.Close()
 	nm := *name
 	if nm == "" {
 		nm = filepath.Base(path)
@@ -298,7 +298,17 @@ func cmdPut(args []string) error {
 	if err != nil {
 		return err
 	}
-	resp, err := http.Post(base+"/put?name="+url.QueryEscape(nm), "application/octet-stream", bytes.NewReader(data))
+	// Stream the file as the request body (no whole-file buffering); set
+	// ContentLength so the daemon/server can frame it.
+	req, err := http.NewRequest(http.MethodPost, base+"/put?name="+url.QueryEscape(nm), f)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/octet-stream")
+	if fi, err := f.Stat(); err == nil {
+		req.ContentLength = fi.Size()
+	}
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("daemon unreachable (is `blockstack start` running?): %w", err)
 	}
@@ -328,15 +338,22 @@ func cmdGet(args []string) error {
 		return fmt.Errorf("daemon unreachable: %w", err)
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != 200 {
+		body, _ := io.ReadAll(resp.Body)
 		return fmt.Errorf("%s", body)
 	}
+	// Stream the response straight to the destination (no whole-file buffering).
 	if *out == "" {
-		_, _ = os.Stdout.Write(body)
-		return nil
+		_, err := io.Copy(os.Stdout, resp.Body)
+		return err
 	}
-	return os.WriteFile(*out, body, 0o644)
+	f, err := os.Create(*out)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = io.Copy(f, resp.Body)
+	return err
 }
 
 func cmdLs(args []string) error {

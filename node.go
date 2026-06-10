@@ -488,32 +488,6 @@ func (n *Node) requestBlock(ctx context.Context, pid peer.ID, cid string) ([]byt
 	return readFrame(s)
 }
 
-// replicateChunks co-locates a file's entire chunk set on up to `factor-1`
-// connected peers, returning the holder IDs (self first). A peer is counted as a
-// holder only if it accepts every chunk, so the holder set means "holds the full
-// file" — keeping failover, offline detection and re-replication file-grained.
-func (n *Node) replicateChunks(ctx context.Context, cids []string, blobs [][]byte, factor int) []string {
-	holders := []string{n.selfID()}
-	want := factor - 1
-	for _, pid := range n.connectedPeers() {
-		if want <= 0 {
-			break
-		}
-		ok := true
-		for i, cid := range cids {
-			if err := n.sendBlock(ctx, pid, cid, blobs[i]); err != nil {
-				ok = false
-				break
-			}
-		}
-		if ok {
-			holders = append(holders, pid.String())
-			want--
-		}
-	}
-	return holders
-}
-
 // holdsFile reports whether this node stores every chunk of an entry locally.
 func (n *Node) holdsFile(e Entry) bool {
 	for _, cid := range e.Chunks {

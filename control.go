@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"time"
+
+	"github.com/libp2p/go-libp2p/core/peer"
 )
 
 const replicationFactor = 2
@@ -48,19 +50,14 @@ func (n *Node) httpPut(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing name", 400)
 		return
 	}
-	plain, err := io.ReadAll(r.Body)
-	if err != nil {
-		http.Error(w, err.Error(), 400)
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
-	cid, holders, err := n.putFile(ctx, name, plain)
+	cid, size, holders, err := n.putStream(ctx, name, r.Body)
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
 	}
-	writeJSON(w, map[string]any{"cid": cid, "holders": holders, "size": len(plain)})
+	writeJSON(w, map[string]any{"cid": cid, "holders": holders, "size": size})
 }
 
 // canWrite reports whether this node may add files to the pool: it must be an
@@ -69,36 +66,79 @@ func (n *Node) canWrite() bool {
 	return n.cfg.activated() && canUpload(n.cfg.role())
 }
 
-// putFile splits plain into chunks, encrypts each under the pool key, stores +
-// replicates every chunk block, then builds, signs, indexes and gossips the
-// entry whose CID is the manifest root over the chunk CIDs. Shared by the HTTP
-// control API and the writable FUSE mount. Caller is responsible for the role
-// gate (canUpload) before invoking.
+// putFile is the buffered convenience wrapper around putStream, used by the FUSE
+// mount which already holds the whole file in memory.
 func (n *Node) putFile(ctx context.Context, name string, plain []byte) (string, []string, error) {
+	cid, _, holders, err := n.putStream(ctx, name, bytes.NewReader(plain))
+	return cid, holders, err
+}
+
+// putStream reads src one chunk at a time, encrypting + storing + replicating each
+// chunk block as it goes, so a file never has to fit in memory whole. It picks the
+// replica peer set once (up to factor-1 connected peers) and pushes every chunk to
+// that same set, keeping a file's chunks co-located. Returns the manifest CID, the
+// total plaintext size, and the holder set. Caller is responsible for the role gate
+// (canUpload) before invoking.
+func (n *Node) putStream(ctx context.Context, name string, src io.Reader) (string, int64, []string, error) {
 	key, err := n.cfg.poolKey()
 	if err != nil {
-		return "", nil, err
+		return "", 0, nil, err
 	}
-	parts := splitChunks(plain)
-	chunkCIDs := make([]string, len(parts))
-	blobs := make([][]byte, len(parts))
-	for i, p := range parts {
-		ciphertext, err := encrypt(key, p)
-		if err != nil {
-			return "", nil, err
+	// Choose replica targets once so all chunks land on the same holder set.
+	want := replicationFactor - 1
+	var replicas []peer.ID
+	for _, pid := range n.connectedPeers() {
+		if want <= 0 {
+			break
 		}
-		cid := cidOf(ciphertext)
-		if err := n.store.put(cid, ciphertext); err != nil {
-			return "", nil, err
+		replicas = append(replicas, pid)
+		want--
+	}
+	replicaOK := make([]bool, len(replicas))
+	for i := range replicaOK {
+		replicaOK[i] = true
+	}
+
+	var chunkCIDs []string
+	var total int64
+	buf := make([]byte, chunkSize)
+	for {
+		nr, rerr := io.ReadFull(src, buf)
+		if nr > 0 {
+			total += int64(nr)
+			ciphertext, err := encrypt(key, buf[:nr])
+			if err != nil {
+				return "", 0, nil, err
+			}
+			cid := cidOf(ciphertext)
+			if err := n.store.put(cid, ciphertext); err != nil {
+				return "", 0, nil, err
+			}
+			chunkCIDs = append(chunkCIDs, cid)
+			for i, pid := range replicas {
+				if replicaOK[i] && n.sendBlock(ctx, pid, cid, ciphertext) != nil {
+					replicaOK[i] = false // peer dropped mid-file; stop counting it
+				}
+			}
 		}
-		chunkCIDs[i] = cid
-		blobs[i] = ciphertext
+		if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
+			break
+		}
+		if rerr != nil {
+			return "", 0, nil, rerr
+		}
+	}
+
+	holders := []string{n.selfID()}
+	for i, pid := range replicas {
+		if replicaOK[i] {
+			holders = append(holders, pid.String())
+		}
 	}
 	manifest := manifestCID(chunkCIDs)
-	holders := n.replicateChunks(ctx, chunkCIDs, blobs, replicationFactor)
 	e := Entry{
 		Name:         name,
-		Size:         int64(len(plain)),
+		Size:         total,
 		CID:          manifest,
 		Chunks:       chunkCIDs,
 		Holders:      holders,
@@ -108,38 +148,49 @@ func (n *Node) putFile(ctx context.Context, name string, plain []byte) (string, 
 	}
 	sig, err := signEntry(n.priv, e)
 	if err != nil {
-		return "", nil, err
+		return "", 0, nil, err
 	}
 	e.Sig = sig
 	n.index.put(e)
 	_ = n.publishEntry(ctx, e)
-	return manifest, holders, nil
+	return manifest, total, holders, nil
 }
 
-// readFile reassembles a file from its chunks: it verifies the chunk list hashes
-// to the signed manifest CID, then fetches (with per-chunk failover), decrypts
-// and concatenates each chunk. Returns an error if any chunk is unreachable.
+// readFile is the buffered convenience wrapper around readStream, used by the FUSE
+// mount which serves reads from an in-memory copy.
 func (n *Node) readFile(ctx context.Context, e Entry) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := n.readStream(ctx, e, &buf); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// readStream reassembles a file to dst one chunk at a time: it verifies the chunk
+// list hashes to the signed manifest CID, then fetches (with per-chunk failover),
+// decrypts and writes each chunk in order. No more than one chunk is held in memory.
+func (n *Node) readStream(ctx context.Context, e Entry, dst io.Writer) error {
 	if manifestCID(e.Chunks) != e.CID {
-		return nil, fmt.Errorf("manifest mismatch: chunk list does not match signed CID")
+		return fmt.Errorf("manifest mismatch: chunk list does not match signed CID")
 	}
 	key, err := n.cfg.poolKey()
 	if err != nil {
-		return nil, err
+		return err
 	}
-	var buf bytes.Buffer
 	for _, cid := range e.Chunks {
 		ciphertext, err := n.fetchBlock(ctx, cid, e.Holders)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		plain, err := decrypt(key, ciphertext)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		buf.Write(plain)
+		if _, err := dst.Write(plain); err != nil {
+			return err
+		}
 	}
-	return buf.Bytes(), nil
+	return nil
 }
 
 func (n *Node) httpGet(w http.ResponseWriter, r *http.Request) {
@@ -153,15 +204,15 @@ func (n *Node) httpGet(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "deleted", 410)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
-	plain, err := n.readFile(ctx, e)
-	if err != nil {
+	w.Header().Set("Content-Type", "application/octet-stream")
+	if err := n.readStream(ctx, e, w); err != nil {
+		// Headers may already be sent for a large file; the truncated body plus a
+		// logged error is the best we can do once streaming has begun.
 		http.Error(w, "offline: "+err.Error(), 503)
 		return
 	}
-	w.Header().Set("Content-Type", "application/octet-stream")
-	_, _ = w.Write(plain)
 }
 
 func (n *Node) httpLs(w http.ResponseWriter, r *http.Request) {

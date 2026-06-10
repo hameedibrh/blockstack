@@ -75,23 +75,6 @@ func manifestCID(chunkCIDs []string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// splitChunks slices plaintext into chunkSize pieces (the last may be short).
-// Returns a single empty slice's worth of zero chunks for empty input.
-func splitChunks(plain []byte) [][]byte {
-	if len(plain) == 0 {
-		return nil
-	}
-	var out [][]byte
-	for off := 0; off < len(plain); off += chunkSize {
-		end := off + chunkSize
-		if end > len(plain) {
-			end = len(plain)
-		}
-		out = append(out, plain[off:end])
-	}
-	return out
-}
-
 // entryCanon is the canonical byte form of an entry's immutable fields.
 // Holders are deliberately excluded — they change as redundancy is repaired,
 // so any node may extend the holder set without invalidating the signature.
