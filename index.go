@@ -89,6 +89,22 @@ func (i *Index) addHolder(name, holder string) (Entry, bool) {
 	return e, true
 }
 
+// liveCIDs returns the set of chunk CIDs referenced by non-deleted entries.
+// Used by the GC sweep to identify blocks that must be kept.
+func (i *Index) liveCIDs() map[string]bool {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	live := map[string]bool{}
+	for _, e := range i.entries {
+		if !e.Deleted {
+			for _, cid := range e.Chunks {
+				live[cid] = true
+			}
+		}
+	}
+	return live
+}
+
 func (i *Index) list() []Entry {
 	i.mu.RLock()
 	defer i.mu.RUnlock()

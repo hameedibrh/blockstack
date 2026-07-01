@@ -12,6 +12,8 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 )
 
+const gcMinAge = 60 * time.Second
+
 const replicationFactor = 2
 
 // lsRow is the per-file view returned to the CLI.
@@ -35,6 +37,7 @@ func (n *Node) serveControl(addr string) error {
 	mux.HandleFunc("/status", n.httpStatus)
 	mux.HandleFunc("/requests", n.httpRequests)
 	mux.HandleFunc("/approve", n.httpApprove)
+	mux.HandleFunc("/gc", n.httpGC)
 	return http.ListenAndServe(addr, mux)
 }
 
@@ -401,6 +404,25 @@ func (n *Node) httpApprove(w http.ResponseWriter, r *http.Request) {
 		"node_name": jr.NodeName,
 		"role":      jr.GrantedRole,
 	})
+}
+
+// runGC sweeps the local block store, deleting any block not referenced by a
+// live (non-deleted) index entry and older than gcMinAge. Returns (blocksDeleted, bytesFreed).
+func (n *Node) runGC() (int, int64, error) {
+	return n.store.gc(n.index.liveCIDs(), gcMinAge)
+}
+
+func (n *Node) httpGC(w http.ResponseWriter, r *http.Request) {
+	if !n.cfg.activated() {
+		http.Error(w, "forbidden: node not yet approved", 403)
+		return
+	}
+	deleted, freed, err := n.runGC()
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	writeJSON(w, map[string]any{"blocks_deleted": deleted, "bytes_freed": freed})
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

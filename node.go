@@ -132,6 +132,7 @@ func newNode(ctx context.Context, cfg *Config) (*Node, error) {
 	}
 	go n.indexLoop(ctx, sub)
 	go n.reReplicateLoop(ctx)
+	go n.gcLoop(ctx)
 
 	// A pending member polls discovered peers until an admin approves it and
 	// hands back the sealed pool key.
@@ -601,6 +602,24 @@ func (n *Node) reReplicateLoop(ctx context.Context) {
 			return
 		case <-t.C:
 			n.reReplicateOnce(ctx)
+		}
+	}
+}
+
+// gcLoop runs a block-store sweep once per hour, removing orphaned chunk blocks
+// left behind by tombstoned or renamed entries. The 60-second minAge in runGC
+// prevents racing with in-progress uploads.
+func (n *Node) gcLoop(ctx context.Context) {
+	t := time.NewTicker(1 * time.Hour)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if n.cfg.activated() {
+				_, _, _ = n.runGC()
+			}
 		}
 	}
 }

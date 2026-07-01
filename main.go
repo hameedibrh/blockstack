@@ -45,6 +45,8 @@ func main() {
 		err = cmdLs(os.Args[2:])
 	case "status":
 		err = cmdStatus(os.Args[2:])
+	case "gc":
+		err = cmdGC(os.Args[2:])
 	default:
 		usage()
 		os.Exit(1)
@@ -70,6 +72,7 @@ Usage:
   blockstack mv       <old> <new>                                        rename a file (data stays put)
   blockstack ls
   blockstack status
+  blockstack gc                                                              sweep orphaned chunk blocks from local store
 
 Members never receive the pool key until an admin approves them. Set
 BLOCKSTACK_HOME to run multiple nodes on one machine.
@@ -447,5 +450,31 @@ func cmdStatus(args []string) error {
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
 	fmt.Print(string(body))
+	return nil
+}
+
+func cmdGC(args []string) error {
+	base, err := ctrlBase()
+	if err != nil {
+		return err
+	}
+	resp, err := http.Post(base+"/gc", "", nil)
+	if err != nil {
+		return fmt.Errorf("daemon unreachable: %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 {
+		return fmt.Errorf("%s", body)
+	}
+	var result struct {
+		BlocksDeleted int   `json:"blocks_deleted"`
+		BytesFreed    int64 `json:"bytes_freed"`
+	}
+	if err := json.Unmarshal(body, &result); err != nil {
+		fmt.Print(string(body))
+		return nil
+	}
+	fmt.Printf("gc: %d blocks deleted, %d bytes freed\n", result.BlocksDeleted, result.BytesFreed)
 	return nil
 }
