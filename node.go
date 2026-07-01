@@ -12,12 +12,14 @@ import (
 	"time"
 
 	"github.com/libp2p/go-libp2p"
+	dht "github.com/libp2p/go-libp2p-kad-dht"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
+	"github.com/libp2p/go-libp2p/core/routing"
 	"github.com/libp2p/go-libp2p/p2p/discovery/mdns"
 )
 
@@ -66,6 +68,7 @@ type Node struct {
 	ps    *pubsub.PubSub
 	topic *pubsub.Topic
 	priv  crypto.PrivKey // identity key, used to sign index entries
+	kad   *dht.IpfsDHT  // nil until newNode wires it up
 
 	mu    sync.RWMutex
 	peers map[peer.ID]struct{}
@@ -74,14 +77,26 @@ type Node struct {
 	admin   *AdminState // non-nil only on the cluster admin node
 }
 
-func newNode(ctx context.Context, cfg *Config) (*Node, error) {
+// newNode starts a BlockStack daemon. bootstrapPeers are full /p2p/ multiaddrs
+// of known cluster nodes (used for WAN connectivity in addition to mDNS).
+// noMDNS disables mDNS LAN discovery (useful when testing bootstrap-only paths).
+func newNode(ctx context.Context, cfg *Config, bootstrapPeers []peer.AddrInfo, noMDNS bool) (*Node, error) {
 	priv, err := loadOrCreateIdentity()
 	if err != nil {
 		return nil, err
 	}
+
+	var kad *dht.IpfsDHT
 	h, err := libp2p.New(
 		libp2p.Identity(priv),
 		libp2p.ListenAddrStrings(fmt.Sprintf("/ip4/0.0.0.0/tcp/%d", cfg.ListenPort)),
+		libp2p.NATPortMap(),
+		libp2p.EnableRelayService(),
+		libp2p.Routing(func(h host.Host) (routing.PeerRouting, error) {
+			var err error
+			kad, err = dht.New(ctx, h, dht.Mode(dht.ModeAutoServer))
+			return kad, err
+		}),
 	)
 	if err != nil {
 		return nil, err
@@ -107,6 +122,7 @@ func newNode(ctx context.Context, cfg *Config) (*Node, error) {
 		ps:    ps,
 		topic: topic,
 		priv:  priv,
+		kad:   kad,
 		peers: map[peer.ID]struct{}{},
 	}
 
@@ -120,10 +136,29 @@ func newNode(ctx context.Context, cfg *Config) (*Node, error) {
 		n.admin = loadAdminState()
 	}
 
-	// LAN discovery via mDNS.
-	disc := mdns.NewMdnsService(h, "blockstack", n)
-	if err := disc.Start(); err != nil {
-		return nil, err
+	// LAN discovery via mDNS (skip when testing bootstrap-only WAN paths).
+	if !noMDNS {
+		disc := mdns.NewMdnsService(h, "blockstack", n)
+		if err := disc.Start(); err != nil {
+			return nil, err
+		}
+	}
+
+	// WAN bootstrap: connect to explicitly provided peers, then seed the DHT.
+	for _, ai := range bootstrapPeers {
+		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		if err := h.Connect(cctx, ai); err != nil {
+			fmt.Printf("bootstrap %s: %v\n", ai.ID, err)
+		} else {
+			n.mu.Lock()
+			n.peers[ai.ID] = struct{}{}
+			n.mu.Unlock()
+			n.syncIndexFrom(ai.ID)
+		}
+		cancel()
+	}
+	if kad != nil && len(bootstrapPeers) > 0 {
+		_ = kad.Bootstrap(ctx)
 	}
 
 	sub, err := topic.Subscribe()
@@ -448,11 +483,39 @@ func (n *Node) handlePut(s network.Stream) {
 	_, _ = s.Write([]byte("ok\n"))
 }
 
+// findAndConnect looks up a peer's addresses via the DHT and connects if not
+// already connected. Used to reach WAN peers known only by peer ID.
+func (n *Node) findAndConnect(ctx context.Context, pid peer.ID) {
+	if n.host.Network().Connectedness(pid) == network.Connected {
+		return
+	}
+	if n.kad == nil {
+		return
+	}
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	ai, err := n.kad.FindPeer(cctx, pid)
+	if err != nil {
+		return
+	}
+	cctx2, cancel2 := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel2()
+	_ = n.host.Connect(cctx2, ai)
+}
+
 // fetchBlock tries local store, then each holder/connected peer until one serves it.
+// On WAN, it uses the DHT to resolve addresses for holders that are not yet connected.
 func (n *Node) fetchBlock(ctx context.Context, cid string, holders []string) ([]byte, error) {
 	if data, err := n.store.get(cid); err == nil {
 		return data, nil
 	}
+	// Attempt DHT lookup for any known holder that is not currently connected.
+	for _, h := range holders {
+		if pid, err := peer.Decode(h); err == nil && pid != n.host.ID() {
+			n.findAndConnect(ctx, pid)
+		}
+	}
+
 	// Build candidate peer set: known holders first, then any connected peer.
 	tried := map[peer.ID]bool{}
 	var candidates []peer.ID

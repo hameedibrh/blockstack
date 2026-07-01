@@ -18,11 +18,12 @@ import (
 // Config is the on-disk node configuration. A node has a stable identity and
 // belongs to at most one cluster at a time (Cluster == nil when unaffiliated).
 type Config struct {
-	NodeName   string      `json:"node_name"`
-	ListenPort int         `json:"listen_port"`
-	CtrlPort   int         `json:"ctrl_port"`
-	ShareGB    int         `json:"share_gb"`
-	Cluster    *Membership `json:"cluster,omitempty"`
+	NodeName       string      `json:"node_name"`
+	ListenPort     int         `json:"listen_port"`
+	CtrlPort       int         `json:"ctrl_port"`
+	ShareGB        int         `json:"share_gb"`
+	BootstrapPeers []string    `json:"bootstrap_peers,omitempty"` // /ip4/.../tcp/.../p2p/<id> multiaddrs
+	Cluster        *Membership `json:"cluster,omitempty"`
 }
 
 // Membership is the node's current cluster affiliation.

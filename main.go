@@ -11,9 +11,11 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/multiformats/go-multiaddr"
 )
 
 func main() {
@@ -63,7 +65,7 @@ func usage() {
 Usage:
   blockstack init     [--name NAME] [--port N] [--ctrl N] [--share 20]   create a cluster (you are admin)
   blockstack join     [--cluster ID] [--role contributor] [--port N] [--ctrl N] [--share 20]
-  blockstack start    [--mount DIR]                                      run the node daemon
+  blockstack start    [--mount DIR] [--bootstrap MULTIADDR] [--no-mdns]  run the node daemon
   blockstack requests                                                    (admin) list pending join requests
   blockstack approve  <node-name|peer-id> [--role R]                     (admin) admit a member, grant the pool key
   blockstack put      <file> [--name NAME]
@@ -125,6 +127,10 @@ func cmdInit(args []string) error {
 	fmt.Println("List requests:      blockstack requests")
 	fmt.Println("Approve a member:   blockstack approve <node-name|peer-id>")
 	fmt.Println("Start the node:     blockstack start")
+	if *port != 0 {
+		fmt.Printf("\nFor WAN members, your bootstrap addr will be:\n  /ip4/<your-public-ip>/tcp/%d/p2p/%s\n", *port, pid)
+		fmt.Printf("Members start with: blockstack start --bootstrap /ip4/<ip>/tcp/%d/p2p/%s\n", *port, pid)
+	}
 	return nil
 }
 
@@ -167,7 +173,10 @@ func cmdJoin(args []string) error {
 func cmdStart(args []string) error {
 	fs := flag.NewFlagSet("start", flag.ExitOnError)
 	mountDir := fs.String("mount", "", "mount the pool as a read-write filesystem at this dir")
+	bootstrapRaw := fs.String("bootstrap", "", "comma-separated bootstrap multiaddrs for WAN (e.g. /ip4/1.2.3.4/tcp/4001/p2p/<id>)")
+	noMDNS := fs.Bool("no-mdns", false, "disable mDNS LAN discovery (use bootstrap only)")
 	_ = fs.Parse(args)
+
 	cfg, err := loadConfig()
 	if err != nil {
 		return err
@@ -175,10 +184,26 @@ func cmdStart(args []string) error {
 	if cfg.Cluster == nil {
 		return fmt.Errorf("node is not in a cluster — run `blockstack init` or `blockstack join` first")
 	}
+
+	// Merge --bootstrap flag with persisted bootstrap peers, dedup.
+	if *bootstrapRaw != "" {
+		for _, s := range strings.Split(*bootstrapRaw, ",") {
+			s = strings.TrimSpace(s)
+			if s != "" {
+				cfg.BootstrapPeers = appendUniq(cfg.BootstrapPeers, s)
+			}
+		}
+		_ = cfg.save()
+	}
+	bootstrapPeers, err := parseBootstrapPeers(cfg.BootstrapPeers)
+	if err != nil {
+		return err
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	n, err := newNode(ctx, cfg)
+	n, err := newNode(ctx, cfg, bootstrapPeers, *noMDNS)
 	if err != nil {
 		return err
 	}
@@ -190,9 +215,16 @@ func cmdStart(args []string) error {
 	} else if !cfg.activated() {
 		fmt.Println("awaiting admin approval; polling discovered peers for the pool key…")
 	}
+	// Print routable addrs with /p2p suffix — these are the bootstrap addrs for other nodes.
 	for _, a := range n.host.Addrs() {
-		fmt.Printf("  listen %s/p2p/%s\n", a, n.selfID())
+		addr := a.String()
+		if strings.Contains(addr, "127.0.0.1") || strings.Contains(addr, "::1") {
+			continue // skip loopback in the hint; loopback still works for local tests
+		}
+		fmt.Printf("  bootstrap addr: %s/p2p/%s\n", addr, n.selfID())
 	}
+	// Always print at least loopback so single-host tests can use it.
+	fmt.Printf("  local addr:     /ip4/127.0.0.1/tcp/%d/p2p/%s\n", cfg.ListenPort, n.selfID())
 	fmt.Printf("control API on 127.0.0.1:%d\n", cfg.CtrlPort)
 
 	if *mountDir != "" {
@@ -211,6 +243,33 @@ func cmdStart(args []string) error {
 	case err := <-errc:
 		return err
 	}
+}
+
+// appendUniq appends s to slice only if not already present.
+func appendUniq(slice []string, s string) []string {
+	for _, existing := range slice {
+		if existing == s {
+			return slice
+		}
+	}
+	return append(slice, s)
+}
+
+// parseBootstrapPeers converts multiaddr strings to peer.AddrInfo.
+func parseBootstrapPeers(addrs []string) ([]peer.AddrInfo, error) {
+	var out []peer.AddrInfo
+	for _, s := range addrs {
+		ma, err := multiaddr.NewMultiaddr(s)
+		if err != nil {
+			return nil, fmt.Errorf("invalid bootstrap addr %q: %w", s, err)
+		}
+		ai, err := peer.AddrInfoFromP2pAddr(ma)
+		if err != nil {
+			return nil, fmt.Errorf("bootstrap addr %q has no /p2p component: %w", s, err)
+		}
+		out = append(out, *ai)
+	}
+	return out, nil
 }
 
 func cmdApprove(args []string) error {
